@@ -118,12 +118,12 @@ class ApplianceSetup(object):
             return self._arc_vmware_resources.create(appliance_id, extension_id)
 
     def check_resource_health(self) -> Tuple[bool, bool]:
-        """Return whether any resource is unhealthy and whether all resources are present and healthy."""
+        """Return whether all resources are healthy and whether any Azure resource exists."""
         self._set_default_subscription()
         appliance = self._find_appliance()
-        unhealthy, complete = self._arc_vmware_resources.check_resource_health()
+        unhealthy, missing, has_existing_resources = self._arc_vmware_resources.check_resource_health()
         if appliance is None:
-            complete = False
+            missing.append(f'resource bridge {self._config["nameForApplianceInAzure"]}')
         else:
             properties = appliance['properties']
             if properties['provisioningState'] != 'Succeeded' or properties.get('status') != 'Running':
@@ -132,12 +132,15 @@ class ApplianceSetup(object):
             else:
                 extension = self._find_vmware_extension()
                 if extension is None:
-                    complete = False
+                    missing.append('VMware extension azure-vmwareoperator')
                 elif extension['provisioningState'] != 'Succeeded':
                     unhealthy.append(f'{extension["id"]} (provisioningState: {extension["provisioningState"]})')
         if unhealthy:
             logging.warning('Found unhealthy resources: %s', '; '.join(unhealthy))
-        return bool(unhealthy), complete and not unhealthy
+        has_existing_resources = has_existing_resources or appliance is not None
+        if missing and has_existing_resources:
+            logging.warning('Missing onboarding resources: %s', '; '.join(missing))
+        return not (unhealthy or missing), has_existing_resources
 
     def _find_appliance(self):
         config = self._config
@@ -184,7 +187,10 @@ class ApplianceSetup(object):
         self._arc_vmware_resources.delete()
         if appliance is not None and self._find_vmware_extension() is not None:
             self._delete_vmware_extension()
-        self._delete_appliance()
+        if appliance is not None or self._check_if_apiserver_is_reachable():
+            self._delete_appliance()
+        else:
+            logging.info('Resource bridge and appliance API server not found; skipping appliance delete.')
         remaining = self._find_appliance()
         if remaining is not None:
             raise InvalidState(f'{remaining["id"]} still exists after offboarding.')

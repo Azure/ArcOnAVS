@@ -37,20 +37,22 @@ class ArcVMwareResources(object):
                 if _find_arm_resource(config, resource_type, name) is not None:
                     raise InvalidState(f'{resource["id"]} still exists after offboarding.')
 
-    def check_resource_health(self) -> Tuple[List[str], bool]:
+    def check_resource_health(self) -> Tuple[List[str], List[str], bool]:
         config = self._config
         prefix = f'/subscriptions/{config["subscriptionId"]}/resourceGroups/{config["resourceGroup"]}/providers'
         bridge_id = f'{prefix}/Microsoft.ResourceConnector/appliances/{config["nameForApplianceInAzure"]}'
         location_id = f'{prefix}/{self._custom_location_type}/{config["customLocationAzureName"]}'
         unhealthy = []
-        complete = True
+        missing = []
+        has_existing_resources = False
         for resource_type, name in (
                 (self._custom_location_type, config['customLocationAzureName']),
                 (self._vcenter_type, config['nameForVCenterInAzure'])):
             resource = _find_arm_resource(config, resource_type, name)
             if resource is None:
-                complete = False
+                missing.append(f'{resource_type} {name}')
                 continue
+            has_existing_resources = True
             properties = resource['properties']
             if resource_type == self._custom_location_type:
                 expected = ((properties.get('hostResourceId'), bridge_id),)
@@ -65,7 +67,7 @@ class ArcVMwareResources(object):
                 raise InvalidState(f'{resource["id"]} does not match the onboarding configuration.')
             if properties['provisioningState'] != 'Succeeded':
                 unhealthy.append(f'{resource["id"]} (provisioningState: {properties["provisioningState"]})')
-        return unhealthy, complete
+        return unhealthy, missing, has_existing_resources
 
     def _create_cl(self, appliance_id, extension_id) -> str:
         config = self._config

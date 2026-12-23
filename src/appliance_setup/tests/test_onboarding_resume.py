@@ -122,13 +122,14 @@ class OnboardingResumeTests(unittest.TestCase):
                 stack.enter_context(patch.object(self.setup, '_set_default_subscription'))
                 delete = stack.enter_context(patch.object(self.setup, 'delete'))
 
-                self.assertEqual(self.setup.check_resource_health(), (True, False))
+                self.assertEqual(self.setup.check_resource_health(), (False, True))
                 delete.assert_not_called()
 
     def test_health_distinguishes_complete_and_incomplete_deployments(self):
-        for missing in (None, 'bridge', 'extension', 'custom-location', 'vcenter'):
+        for missing in (None, 'bridge', 'extension', 'custom-location', 'vcenter', 'all'):
             with self.subTest(missing=missing), ExitStack() as stack:
-                available = {name: resource for name, resource in self.resources.items() if name != missing}
+                available = {name: resource for name, resource in self.resources.items()
+                             if missing not in (name, 'all')}
                 lookup = lambda _config, _type, resource: available.get(resource)
                 extension = None if missing == 'extension' else self.extension
                 stack.enter_context(patch('pkgs._appliance_setup._find_arm_resource', side_effect=lookup))
@@ -136,21 +137,22 @@ class OnboardingResumeTests(unittest.TestCase):
                 stack.enter_context(patch.object(self.setup, '_find_vmware_extension', return_value=extension))
                 stack.enter_context(patch.object(self.setup, '_set_default_subscription'))
 
-                self.assertEqual(self.setup.check_resource_health(), (False, missing is None))
+                self.assertEqual(self.setup.check_resource_health(), (missing is None, missing != 'all'))
 
     def test_onboard_only_rebuilds_after_full_offboard_succeeds(self):
         config = dict(self.config, register=True, isStatic=False)
         customer = SimpleNamespace(customer_resource=object())
+        onboard = [call.env.setup(), call.create(), call.register(customer.customer_resource, self.vcenter_id)]
+        offboard = [call.deregister(customer.customer_resource), call.delete()]
         cases = (
-            ('complete', (False, True), []),
-            ('missing', (False, False), [call.env.setup(), call.create()]),
-            ('unhealthy', (True, False), [
-                call.deregister(customer.customer_resource), call.delete(), call.env.setup(), call.create(),
-                call.register(customer.customer_resource, self.vcenter_id),
-            ]),
-            ('offboard fails', (True, False), [call.deregister(customer.customer_resource), call.delete()]),
+            ('complete', True, (True, True), []),
+            ('first onboard', False, (False, False), onboard),
+            ('partial without registration', False, (False, True), [call.delete()] + onboard),
+            ('partial with registration', True, (False, True), offboard + onboard),
+            ('only registration remains', True, (False, False), offboard + onboard),
+            ('offboard fails', True, (False, True), offboard),
         )
-        for case, health, expected in cases:
+        for case, registered, health, expected in cases:
             with self.subTest(case=case), ExitStack() as stack:
                 actions = Mock()
                 actions.health.return_value = health
@@ -162,7 +164,7 @@ class OnboardingResumeTests(unittest.TestCase):
                         ('create', actions.create), ('check_if_provider_is_registered', Mock())):
                     stack.enter_context(patch.object(self.setup, name, action))
                 stack.enter_context(patch('run.ApplianceSetup', return_value=self.setup))
-                stack.enter_context(patch('run._is_registered_with_private_cloud', return_value=True))
+                stack.enter_context(patch('run._is_registered_with_private_cloud', return_value=registered))
                 stack.enter_context(patch('run.deregister_from_private_cloud', actions.deregister))
                 stack.enter_context(patch('run.register_with_private_cloud', actions.register))
                 stack.enter_context(patch('run.NSXOrchestor'))
@@ -177,11 +179,18 @@ class OnboardingResumeTests(unittest.TestCase):
                 self.assertEqual(actions.mock_calls, [call.health()] + expected)
 
     def test_full_offboard_deletes_all_components_in_dependency_order(self):
-        for bridge_exists, endpoint_reachable in ((True, False), (False, False), (True, True)):
-            with self.subTest(bridge_exists=bridge_exists, endpoint_reachable=endpoint_reachable), ExitStack() as stack:
+        cases = (
+            ('all present', True, False, None, None),
+            ('bridge already gone', False, False, None, None),
+            ('appliance delete fails', True, False, AzCommandError('arcappliance delete command failed.'),
+             (AzCommandError, 'arcappliance delete command failed')),
+            ('appliance still reachable', True, True, None, (InvalidState, 'still reachable after offboarding')),
+        )
+        for case, bridge_exists, endpoint_reachable, delete_error, raises in cases:
+            with self.subTest(case=case), ExitStack() as stack:
                 self.setUp()
                 actions = Mock()
-                actions.appliance.side_effect = lambda: self.resources.pop('bridge', None)
+                actions.appliance.side_effect = delete_error or (lambda: self.resources.pop('bridge', None))
                 actions.vcenter.side_effect = lambda: self.resources.pop('vcenter')
                 actions.location.side_effect = lambda: self.resources.pop('custom-location')
                 if not bridge_exists:
@@ -199,15 +208,15 @@ class OnboardingResumeTests(unittest.TestCase):
                 stack.enter_context(patch.object(self.setup._arc_vmware_resources, '_delete_vcenter', actions.vcenter))
                 stack.enter_context(patch.object(self.setup._arc_vmware_resources, '_delete_cl', actions.location))
 
-                if endpoint_reachable:
-                    with self.assertRaisesRegex(InvalidState, 'still reachable after offboarding'):
+                if raises:
+                    with self.assertRaisesRegex(*raises):
                         self.setup.delete()
                 else:
                     self.setup.delete()
                 expected = [call.vcenter(), call.location()]
                 if bridge_exists:
-                    expected.append(call.extension())
-                self.assertEqual(actions.mock_calls, expected + [call.appliance()])
+                    expected += [call.extension(), call.appliance()]
+                self.assertEqual(actions.mock_calls, expected)
 
     @patch('pkgs._arcvmware_resources._find_arm_resource')
     def test_conflicting_custom_location_does_not_get_overwritten(self, lookup):

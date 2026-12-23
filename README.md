@@ -45,11 +45,11 @@ sudo bash run.sh onboard <path_to_config_avs.json> DEBUG
 
 ### Rerunning onboarding
 
-Rerun `onboard` with the same configuration to resume an interrupted deployment. Healthy resources are reused and missing ones are created. If the private cloud is already registered and all resources are healthy, onboarding exits without changes.
+Rerun `onboard` with the same configuration. If all resources are healthy, they are reused. If the private cloud is already registered, no changes are needed.
 
-If any existing resource is unhealthy, the full deployment is offboarded and onboarded again. The Arc registration is removed first and restored after onboarding if needed. Offboarding deletes the Arc vCenter and its inventory, custom location, extension, resource bridge, and appliance VM. Interactive runs ask for confirmation; onboarding stops if offboarding fails.
+If any resource is missing or unhealthy in an existing deployment, the script offboards what remains and onboards again. It removes and restores the Arc registration if present. Offboarding deletes the Arc vCenter and its inventory, custom location, extension, resource bridge, and appliance VM. Interactive runs ask for confirmation; onboarding stops if offboarding fails. If there are no Azure onboarding resources or Arc registration, onboarding starts without offboarding.
 
-If the appliance VM was deployed but the Azure resource bridge was not created, keep `.temp/kubeconfig` and ensure the appliance API server is reachable before retrying. Resolve configuration conflicts before retrying.
+If only the appliance VM was deployed, keep `.temp/kubeconfig` and ensure the appliance API server is reachable before retrying. Resolve configuration conflicts before retrying.
 
 ## Feedback
 

@@ -108,18 +108,19 @@ def _onboard(config, customer_details, is_automated):
     should_register = config["isAVS"] and config["register"]
     registered = should_register and _is_registered_with_private_cloud(
         config, customer_details.customer_resource)
-    has_unhealthy_resources, all_resources_healthy = appliance_setup.check_resource_health()
+    all_resources_healthy, has_existing_resources = appliance_setup.check_resource_health()
     if registered and all_resources_healthy:
         return
 
     appliance_setup.check_if_provider_is_registered()
-    if has_unhealthy_resources:
+    if not all_resources_healthy and (registered or has_existing_resources):
         if not is_automated and not confirm_prompt(
                 'Offboarding will remove the Arc vCenter and its inventory, custom location, VMware extension, '
                 'and resource bridge appliance VM if present. Continue and onboard fresh?'):
             raise ProgramExit('User chose to exit the program.')
         if registered:
             deregister_from_private_cloud(customer_details.customer_resource)
+            registered = False
         appliance_setup.delete()
 
     if config["isAVS"]:
@@ -129,7 +130,7 @@ def _onboard(config, customer_details, is_automated):
     VMwareEnvSetup(config).setup()
 
     vcenter_id = appliance_setup.create()
-    if should_register and (not registered or has_unhealthy_resources):
+    if should_register and not registered:
         register_with_private_cloud(customer_details.customer_resource, vcenter_id)
 
 
@@ -216,7 +217,8 @@ if __name__ == "__main__":
         # Removing confirm_prompts for automated testing
         if (isAutomated == False) and not confirm_prompt('Do you want to proceed with offboard operation?'):
             raise ProgramExit('User chose to exit the program.')
-        if config["isAVS"] and config["register"]:
+        if (config["isAVS"] and config["register"]
+                and ArcAddOnRetriever().retrieve_data(_customer_details.customer_resource) is not None):
             deregister_from_private_cloud(_customer_details.customer_resource)
         arc_vmware_res = ArcVMwareResources(config)
         appliance_setup = ApplianceSetup(config, arc_vmware_res, isAutomated)
