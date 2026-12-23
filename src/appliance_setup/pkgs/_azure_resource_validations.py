@@ -1,6 +1,7 @@
 import json
 import logging
-from ._az_cli import az_cli
+import re
+from ._az_cli import az_cli, az_cli_with_error_output
 from ._utils import wait_until
 from datetime import timedelta
 from ._exceptions import AzCommandError, InvalidState, OperationTimedoutError
@@ -24,9 +25,15 @@ def _find_arm_resource(config, resource_type, name):
     if resource is None:
         return None
 
-    output, err = az_cli('resource', 'show', '--ids', f'"{resource["id"]}"', '--output', 'json')
+    output, stderr, err = az_cli_with_error_output(
+        'resource', 'show', '--ids', f'"{resource["id"]}"', '--output', 'json')
     if err:
-        raise AzCommandError(f'Could not read Azure resource {resource["id"]}.')
+        if re.search(r'^(?:ERROR:\s*\(ResourceNotFound\)|Code:[ \t]*ResourceNotFound[ \t]*\r?$)',
+                     stderr, re.MULTILINE):
+            return None
+        raise AzCommandError(f'Could not read Azure resource {resource["id"]}: {stderr.strip() or f"exit code {err}"}')
+    if stderr:
+        logging.debug('%s', stderr.strip())
     return json.loads(output)
 
 

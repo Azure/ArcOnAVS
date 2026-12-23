@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from contextlib import ExitStack
+from subprocess import CompletedProcess
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
@@ -67,9 +68,6 @@ class OnboardingResumeTests(unittest.TestCase):
                     if args[:2] == ('resource', 'list'):
                         name = args[args.index('--name') + 1].strip('"')
                         return json.dumps([dict(self.resources[name], name=name)] if name in available else []), 0
-                    if args[:2] == ('resource', 'show'):
-                        resource_id = args[args.index('--ids') + 1].strip('"')
-                        return json.dumps(next(r for r in self.resources.values() if r['id'] == resource_id)), 0
                     if args[:2] == ('k8s-extension', 'list'):
                         return json.dumps([self.extension] if completed else []), 0
                     operation = args[1:3] if args[0] == 'connectedvmware' else args[:2]
@@ -86,6 +84,14 @@ class OnboardingResumeTests(unittest.TestCase):
 
                 for module in ('_appliance_setup', '_arcvmware_resources', '_azure_resource_validations'):
                     stack.enter_context(patch(f'pkgs.{module}.az_cli', side_effect=az))
+
+                def show_resource(*args):
+                    resource_id = args[args.index('--ids') + 1].strip('"')
+                    resource = next(r for r in self.resources.values() if r['id'] == resource_id)
+                    return json.dumps(resource), '', 0
+
+                stack.enter_context(patch(
+                    'pkgs._azure_resource_validations.az_cli_with_error_output', side_effect=show_resource))
                 deploy = stack.enter_context(patch.object(self.setup, '_deploy_and_create_appliance'))
 
                 self.assertEqual(self.setup.create(), self.vcenter_id)
@@ -102,6 +108,26 @@ class OnboardingResumeTests(unittest.TestCase):
                 self.setup.check_resource_health()
             deploy.assert_not_called()
             delete.assert_not_called()
+
+    def test_offboard_skips_vcenter_only_when_arm_read_reports_not_found(self):
+        for code in ('ResourceNotFound', 'AuthorizationFailed'):
+            with self.subTest(code=code), ExitStack() as stack:
+                # ARM lists the vCenter, but the subsequent resource show fails.
+                listed = json.dumps([{'name': 'vcenter', 'id': self.vcenter_id}])
+                lookup = stack.enter_context(patch(
+                    'pkgs._azure_resource_validations.az_cli', side_effect=[(listed, 0), ('[]', 0)]))
+                stderr = f'ERROR: ({code}) Could not read vCenter.\r\nCode: {code}\r\n'.encode()
+                stack.enter_context(patch(
+                    'pkgs._az_cli.subprocess.run', return_value=CompletedProcess('az', 1, b'', stderr)))
+                delete = stack.enter_context(patch('pkgs._arcvmware_resources.az_cli'))
+
+                if code == 'ResourceNotFound':
+                    self.setup._arc_vmware_resources.delete()
+                    self.assertEqual(lookup.call_count, 2)
+                else:
+                    with self.assertRaisesRegex(AzCommandError, 'AuthorizationFailed'):
+                        self.setup._arc_vmware_resources.delete()
+                delete.assert_not_called()
 
     def test_one_unhealthy_resource_is_enough_to_request_a_rebuild(self):
         unhealthy = {
