@@ -22,6 +22,12 @@ You can additionally specify the log level as debug to get DEBUG level logs.
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass; .\run.ps1 -Operation onboard -FilePath <path_to_config_avs.json> -LogLevel DEBUG
 ```
 
+To sign in with a user-assigned managed identity, provide its client ID:
+
+```powershell
+.\run.ps1 -Operation onboard -FilePath <path_to_config_avs.json> -isAutomated $true -ManagedIdentityClientId <client-id>
+```
+
 ### On a Linux machine
 
 Use commands as follows:
@@ -36,6 +42,14 @@ You can additionally specify the log level as debug to get DEBUG level logs.
 sudo chmod +x run.sh
 sudo bash run.sh onboard <path_to_config_avs.json> DEBUG
 ```
+
+### Rerunning onboarding
+
+Rerun `onboard` with the same configuration to resume an interrupted deployment. Healthy resources are reused and missing ones are created. If the private cloud is already registered and all resources are healthy, onboarding exits without changes.
+
+If any existing resource is unhealthy, the full deployment is offboarded and onboarded again. The Arc registration is removed first and restored after onboarding if needed. Offboarding deletes the Arc vCenter and its inventory, custom location, extension, resource bridge, and appliance VM. Interactive runs ask for confirmation; onboarding stops if offboarding fails.
+
+If the appliance VM was deployed but the Azure resource bridge was not created, keep `.temp/kubeconfig` and ensure the appliance API server is reachable before retrying. Resolve configuration conflicts before retrying.
 
 ## Feedback
 
