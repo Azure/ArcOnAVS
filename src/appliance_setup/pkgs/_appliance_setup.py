@@ -1,13 +1,18 @@
 import json, yaml, requests
+from copy import deepcopy
 from datetime import timedelta
 from xmlrpc.client import Boolean
 from tokenize import String
 from pathlib import Path
 import logging
-from ._exceptions import AzCommandError, InvalidOperation, ProgramExit, ArmFeatureNotRegistered, \
-    ClusterExtensionCreationFailed, ArmProviderNotRegistered
+from typing import Tuple
+from ._exceptions import AzCommandError, ProgramExit, ArmFeatureNotRegistered, \
+    ClusterExtensionCreationFailed, ArmProviderNotRegistered, InvalidState
 from ._az_cli import az_cli
-from ._azure_resource_validations import _wait_until_appliance_is_in_running_state
+from ._azure_resource_validations import (
+    _find_arm_resource, _find_named_resource, _require_succeeded,
+    _wait_until_appliance_is_in_running_state,
+)
 from ._utils import TempChangeDir, confirm_prompt, decode_base64, delete_empty_sub_dicts, delete_unassigned_fields, \
     get_value_using_path_in_dict, set_value_using_path_in_dict, create_dir_if_doesnot_exist, get_vm_snapshot_name
 from . import _templates as templates
@@ -97,8 +102,7 @@ class ApplianceSetup(object):
         self._arc_vmware_resources = arc_vmware_resources
         self._isAutomated = isAutomated
 
-    def _copy_proxy_cert_update_config(self):
-        config = self._config
+    def _copy_proxy_cert_update_config(self, config):
         if 'applianceProxyDetails' in config and 'certificateFilePath' in config['applianceProxyDetails']:
             f: str = config['applianceProxyDetails']['certificateFilePath']
             if not os.path.exists(f):
@@ -108,18 +112,61 @@ class ApplianceSetup(object):
             config['applianceProxyDetails']['certificateFilePath'] = fp.name
 
     def create(self):
-        self._create_template_files()
-        self._update_local_yaml_with_user_config()
-        self._set_default_subscription()
-        self._check_if_provider_is_registered()
-        self._validate_appliance()
-        self._prepare_appliance()
-        appliance_id = self._deploy_and_create_appliance()
-        extension_id = self._create_or_delete_vmware_extension('create')
+        appliance_id = self._get_or_create_appliance(self._find_appliance())
+        extension_id = self._create_vmware_extension()
         if extension_id is not None:
             return self._arc_vmware_resources.create(appliance_id, extension_id)
 
-    def _check_if_provider_is_registered(self):
+    def check_resource_health(self) -> Tuple[bool, bool]:
+        """Return whether all resources are healthy and whether any Azure resource exists."""
+        self._set_default_subscription()
+        appliance = self._find_appliance()
+        unhealthy, missing, has_existing_resources = self._arc_vmware_resources.check_resource_health()
+        if appliance is None:
+            missing.append(f'resource bridge {self._config["nameForApplianceInAzure"]}')
+        else:
+            properties = appliance['properties']
+            if properties['provisioningState'] != 'Succeeded' or properties.get('status') != 'Running':
+                unhealthy.append(f'{appliance["id"]} (provisioningState: {properties["provisioningState"]}, '
+                                 f'status: {properties.get("status")})')
+            else:
+                extension = self._find_vmware_extension()
+                if extension is None:
+                    missing.append('VMware extension azure-vmwareoperator')
+                elif extension['provisioningState'] != 'Succeeded':
+                    unhealthy.append(f'{extension["id"]} (provisioningState: {extension["provisioningState"]})')
+        if unhealthy:
+            logging.warning('Found unhealthy resources: %s', '; '.join(unhealthy))
+        has_existing_resources = has_existing_resources or appliance is not None
+        if missing and has_existing_resources:
+            logging.warning('Missing onboarding resources: %s', '; '.join(missing))
+        return not (unhealthy or missing), has_existing_resources
+
+    def _find_appliance(self):
+        config = self._config
+        appliance = _find_arm_resource(
+            config, 'Microsoft.ResourceConnector/appliances', config['nameForApplianceInAzure'])
+        if appliance is not None and \
+                appliance['properties']['infrastructureConfig']['provider'].casefold() != 'vmware':
+            raise InvalidState(f'{appliance["id"]} is not a VMware resource bridge.')
+        return appliance
+
+    def _get_or_create_appliance(self, appliance):
+        if appliance is not None:
+            logging.info('Reusing resource bridge %s.', appliance['id'])
+            return appliance['id']
+
+        self._create_template_files()
+        self._update_local_yaml_with_user_config()
+        return self._deploy_and_create_appliance()
+
+    def _find_vmware_extension(self):
+        config = self._config
+        return _find_named_resource(
+            'azure-vmwareoperator', 'k8s-extension', 'list', '-g', f'"{config["resourceGroup"]}"',
+            '--cluster-name', f'"{config["nameForApplianceInAzure"]}"', '--cluster-type', 'appliances')
+
+    def check_if_provider_is_registered(self):
         for item in self._list_of_required_features:
             namespace: str = item['namespace']
 
@@ -136,15 +183,19 @@ class ApplianceSetup(object):
         self._create_template_files()
         self._update_local_yaml_with_user_config()
         self._set_default_subscription()
-        try:
-            self._arc_vmware_resources.delete()
-        except AzCommandError as e:
-            logging.info(e)
-        try:
-            self._create_or_delete_vmware_extension('delete')
-        except AzCommandError as e:
-            logging.info(e)
-        self._delete_appliance()
+        appliance = self._find_appliance()
+        self._arc_vmware_resources.delete()
+        if appliance is not None and self._find_vmware_extension() is not None:
+            self._delete_vmware_extension()
+        if appliance is not None or self._check_if_apiserver_is_reachable():
+            self._delete_appliance()
+        else:
+            logging.info('Resource bridge and appliance API server not found; skipping appliance delete.')
+        remaining = self._find_appliance()
+        if remaining is not None:
+            raise InvalidState(f'{remaining["id"]} still exists after offboarding.')
+        if self._check_if_apiserver_is_reachable():
+            raise InvalidState('The appliance API server is still reachable after offboarding.')
 
     def _check_if_apiserver_is_reachable(self):
         config = self._config
@@ -182,12 +233,12 @@ class ApplianceSetup(object):
 
     def _deploy_and_create_appliance(self) -> str:
         is_api_server_reachable = self._check_if_apiserver_is_reachable()
+        if not is_api_server_reachable:
+            self._validate_appliance()
+            self._prepare_appliance()
         with TempChangeDir(self._temp_dir):
             config = self._config
             apiserver_address = config['applianceControlPlaneIpAddress']
-            # Removing confirm_prompts for automated testing 
-            # TODO Check what needs to be done in case there is a reachable ApiServer
-            # For now, we consider the Api server to be correctly configured and don't deploy a new one.
             if (not self._isAutomated and (is_api_server_reachable and not confirm_prompt(
                     f'An ApiServer is already reachable on endpoint {apiserver_address}. Deployment will be skipped. Do you want to continue?'))):
                 raise ProgramExit('User chose to exit the program.')
@@ -196,8 +247,6 @@ class ApplianceSetup(object):
                 res, err = az_cli('arcappliance', 'deploy', 'vmware',
                                   '--config-file', 'vmware-appliance.yaml')
                 if err:
-                    # Removing confirm_prompts for automated testing
-                    # Considering if deploy command fails, we fail the automation
                     if self._isAutomated or not confirm_prompt('Deployment failed. Still want to proceed?'):
                         raise AzCommandError('arcappliance deploy command failed.')
                 logging.info("arcappliance deploy command succeeded")
@@ -243,10 +292,8 @@ class ApplianceSetup(object):
                 raise AzCommandError('arcappliance delete command failed.')
             logging.info("arcappliance delete command succeeded")
 
-    def _create_or_delete_vmware_extension(self, op='create') -> str:
+    def _create_vmware_extension(self) -> str:
         config = self._config
-        if op not in ['create', 'delete']:
-            raise InvalidOperation('Supported operations are \"create\" and \"delete\".')
         name = 'azure-vmwareoperator'
         rg = config['resourceGroup']
         appliance_name = config['nameForApplianceInAzure']
@@ -262,54 +309,61 @@ class ApplianceSetup(object):
         except KeyError:
             pass
 
-        res = None
-        if op == 'create':
+        extension = self._find_vmware_extension()
+        if extension is not None:
+            _require_succeeded(extension['id'], extension['provisioningState'])
+            if extension['extensionType'].casefold() != extension_type.casefold():
+                raise InvalidState(f'{extension["id"]} does not match the configured VMware extension.')
+            logging.info('Reusing VMware extension %s.', extension['id'])
+            return extension['id']
 
-            logging.info('Creating VMware extension...')
+        logging.info('Creating VMware extension...')
 
-            _wait_until_appliance_is_in_running_state(config, timeout=timedelta(minutes=120))
+        _wait_until_appliance_is_in_running_state(config, timeout=timedelta(minutes=120))
 
-            res, err = az_cli('k8s-extension', 'create',
-                              '-n', name,
-                              '-g', rg,
-                              '--cluster-name', f'"{appliance_name}"',
-                              '--cluster-type', 'appliances',
-                              '--scope', 'cluster',
-                              '--extension-type', f'"{extension_type}"',
-                              '--release-train', f'"{release_train}"',
-                              '--release-namespace', f'"{name}"',
-                              '--auto-upgrade', 'true',
-                              '--config', 'Microsoft.CustomLocation.ServiceAccount=azure-vmwareoperator'
-                              )
-            if err:
-                raise AzCommandError(f'Create k8s-extension instance failed.')
+        res, err = az_cli('k8s-extension', 'create',
+                          '-n', name,
+                          '-g', rg,
+                          '--cluster-name', f'"{appliance_name}"',
+                          '--cluster-type', 'appliances',
+                          '--scope', 'cluster',
+                          '--extension-type', f'"{extension_type}"',
+                          '--release-train', f'"{release_train}"',
+                          '--release-namespace', f'"{name}"',
+                          '--auto-upgrade', 'true',
+                          '--config', 'Microsoft.CustomLocation.ServiceAccount=azure-vmwareoperator'
+                          )
+        if err:
+            raise AzCommandError(f'Create k8s-extension instance failed.')
 
-            # Adding explicit get call to work around ongoing issue where
-            # Az CLI put calls do not return the complete resource payload
-            res, err = az_cli('k8s-extension', 'show',
-                              '-n', name,
-                              '-g', rg,
-                              '--cluster-name', f'"{appliance_name}"',
-                              '--cluster-type', 'appliances',
-                              )
-            if err:
-                raise AzCommandError(f'Get k8s-extension instance failed.')
-            res = json.loads(res)
-            if res['provisioningState'] != 'Succeeded':
-                raise ClusterExtensionCreationFailed(f"cluster extension creation failed. response id {res}")
-            logging.info("Create k8s-extension instance command succeeded")
-            return res['id']
-        else:
-            logging.info('Deleting VMware extension...')
-            _, err = az_cli('k8s-extension', 'delete', '-y',
-                            '-n', 'azure-vmwareoperator',
-                            '-g', f'"{rg}"',
-                            '--cluster-name', f'"{appliance_name}"',
-                            '--cluster-type', 'appliances',
-                            )
-            if err:
-                raise AzCommandError(f'Delete k8s-extension instance failed.')
-            logging.info("Delete k8s-extension instance command succeeded")
+        # Adding explicit get call to work around ongoing issue where
+        # Az CLI put calls do not return the complete resource payload
+        res, err = az_cli('k8s-extension', 'show',
+                          '-n', name,
+                          '-g', rg,
+                          '--cluster-name', f'"{appliance_name}"',
+                          '--cluster-type', 'appliances',
+                          )
+        if err:
+            raise AzCommandError(f'Get k8s-extension instance failed.')
+        res = json.loads(res)
+        if res['provisioningState'] != 'Succeeded':
+            raise ClusterExtensionCreationFailed(f"cluster extension creation failed. response id {res}")
+        logging.info("Create k8s-extension instance command succeeded")
+        return res['id']
+
+    def _delete_vmware_extension(self):
+        config = self._config
+        logging.info('Deleting VMware extension...')
+        _, err = az_cli('k8s-extension', 'delete', '-y',
+                        '-n', 'azure-vmwareoperator',
+                        '-g', f'"{config["resourceGroup"]}"',
+                        '--cluster-name', f'"{config["nameForApplianceInAzure"]}"',
+                        '--cluster-type', 'appliances',
+                        )
+        if err:
+            raise AzCommandError(f'Delete k8s-extension instance failed.')
+        logging.info("Delete k8s-extension instance command succeeded")
 
     def _create_template_files(self):
         create_dir_if_doesnot_exist(self._temp_dir)
@@ -328,8 +382,7 @@ class ApplianceSetup(object):
                 data = templates.vmware_infra
                 f.write(decode_base64(data))
 
-    def _delete_keys_if_empty(self):
-        config = self._config
+    def _delete_keys_if_empty(self, config):
         try:
             v = config['applianceProxyDetails']['certificateFilePath']
             if str.strip(v) == "":
@@ -338,9 +391,9 @@ class ApplianceSetup(object):
             pass
 
     def _update_local_yaml_with_user_config(self):
-        self._delete_keys_if_empty()
-        self._copy_proxy_cert_update_config()
-        config = self._config
+        config = deepcopy(self._config)
+        self._delete_keys_if_empty(config)
+        self._copy_proxy_cert_update_config(config)
         # TODO Remove workaround as soon as appliance is fixed
         config['vCenterAddress'] = config['vCenterFQDN']
         appliance: dict = None

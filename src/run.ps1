@@ -3,9 +3,8 @@ Param(
     [parameter(Mandatory=$true)][string]$Operation,
     [Parameter(Mandatory=$true)] [string] $FilePath,
     [Parameter(Mandatory=$false)] [string] $LogLevel = 'INFO',
-    [Parameter(Mandatory=$false)] [bool] $isAutomated = $false # isAutomated Parameter is set to true if it is an automation testing Run.
-                                                                # In case this param is true, we use az login --identity, which logs in Azure VM's identity
-                                                                # and skips the confirm prompts.
+    [Parameter(Mandatory=$false)] [bool] $isAutomated = $false,
+    [Parameter(Mandatory=$false)] [string] $ManagedIdentityClientId
 )
 
 $majorVersion = $PSVersionTable.PSVersion.Major
@@ -278,13 +277,17 @@ $az_account_check_token = az account get-access-token
 if ($az_account_check_token -eq $null){
     setPathForAzCliCert -config $config
     if ($isAutomated)
-	{
-        az login --identity
-	}
+    {
+        if ([string]::IsNullOrWhiteSpace($ManagedIdentityClientId))
+        {
+            throw "ManagedIdentityClientId is required when isAutomated is true."
+        }
+        az login --identity --client-id $ManagedIdentityClientId
+    }
     else
-	{
+    {
         az login --use-device-code
-	}
+    }
 }
 
 foreach($x in $AzExtensions.GetEnumerator())

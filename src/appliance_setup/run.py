@@ -20,13 +20,13 @@ from avs.avsarconboarder.processor.nsx.helper._DNSHelper import DNSHelper
 from avs.avsarconboarder.constants import Constant
 from avs.avsarconboarder.utils.user_config_validatator import ConfigValidator
 from avs.avsarconboarder.utils.utils import validate_region
-from avs.converter._converter import Converter
 from avs.converter.nsx.nsx_converter import DHCPConverter, SegmentConverter
 from pkgs import ApplianceSetup, VMwareEnvSetup, ArcVMwareResources
 from pkgs._exceptions import FilePathNotFoundInArgs, InvalidOperation, InternetNotEnabled, InvalidRegion, ProgramExit, InvalidInputError
 from avs.avsarconboarder.entity.request.arc_addon_request import ArcAddonRequest
 from avs.avsarconboarder.creator.arcaddon.arc_addon_creator import ArcAddonCreator
 from avs.avsarconboarder.deleter.arcadon.arc_addon_deleter import ArcAddonDeleter
+from pkgs._azure_resource_validations import _require_succeeded
 from pkgs._utils import confirm_prompt
 from avs.avsarconboarder.retriever.arcaddon.arc_add_on_retriever import ArcAddOnRetriever
 
@@ -80,12 +80,59 @@ def deregister_from_private_cloud(customer_resource):
     arc_addon_deleter = ArcAddonDeleter()
     arc_addon_deleter.delete(customer_resource)
 
+def _is_registered_with_private_cloud(config, customer_resource):
+    addon = ArcAddOnRetriever().retrieve_data(customer_resource)
+    if addon is None:
+        return False
+
+    vcenter_id = (f'/subscriptions/{config["subscriptionId"]}/resourceGroups/{config["resourceGroup"]}'
+                  f'/providers/Microsoft.ConnectedVMwarevSphere/vcenters/{config["nameForVCenterInAzure"]}')
+    properties = addon['properties']
+    if properties.get('vCenter', '').casefold() != vcenter_id.casefold():
+        raise InvalidInputError('The private cloud is already Arc-onboarded to a different vCenter. '
+                                'Use the original onboarding configuration.')
+    _require_succeeded(addon['id'], properties['provisioningState'])
+    logging.info('The private cloud is already Arc-onboarded to %s.', vcenter_id)
+    return True
+
+
 def _populate_default_values_of_optional_fields_in_config(config):
     config["isAVS"] = config.get("isAVS", True)
     config["register"] = config.get("register", True)
 
     #TODO: Remove isStatic default when we support DHCP Configuration
     config["isStatic"] = config.get("isStatic", True)
+
+def _onboard(config, customer_details, is_automated):
+    appliance_setup = ApplianceSetup(config, ArcVMwareResources(config), is_automated)
+    should_register = config["isAVS"] and config["register"]
+    registered = should_register and _is_registered_with_private_cloud(
+        config, customer_details.customer_resource)
+    all_resources_healthy, has_existing_resources = appliance_setup.check_resource_health()
+    if registered and all_resources_healthy:
+        return
+
+    appliance_setup.check_if_provider_is_registered()
+    if not all_resources_healthy and (registered or has_existing_resources):
+        if not is_automated and not confirm_prompt(
+                'Offboarding will remove the Arc vCenter and its inventory, custom location, VMware extension, '
+                'and resource bridge appliance VM if present. Continue and onboard fresh?'):
+            raise ProgramExit('User chose to exit the program.')
+        if registered:
+            deregister_from_private_cloud(customer_details.customer_resource)
+            registered = False
+        appliance_setup.delete()
+
+    if config["isAVS"]:
+        dhcp_config = DHCPConverter().convert_data(config) if config["isStatic"] else None
+        segment_config = SegmentConverter().convert_data(config)
+        NSXOrchestor(customer_details, dhcp_config, segment_config).orchestrate()
+    VMwareEnvSetup(config).setup()
+
+    vcenter_id = appliance_setup.create()
+    if should_register and not registered:
+        register_with_private_cloud(customer_details.customer_resource, vcenter_id)
+
 
 if __name__ == "__main__":
     try:
@@ -134,6 +181,7 @@ if __name__ == "__main__":
 
     _populate_default_values_of_optional_fields_in_config(config)
 
+    _customer_details = None
     if config["isAVS"]:
         logging.info("avs enabled")
         avs_config_validator = ConfigValidator(config)
@@ -164,38 +212,13 @@ if __name__ == "__main__":
             config[Constant.DNS_SERVICE_IP] = [dns_data.server_details['properties']['dnsServiceIp']]
 
     if operation == 'onboard':
-        if config["register"]:
-            arc_add_on_retriever: ArcAddOnRetriever = ArcAddOnRetriever()
-            arc_add_on_details =  arc_add_on_retriever.retrieve_data(_customer_details.customer_resource)
-            if arc_add_on_details:
-                raise InvalidInputError("Cannot Onboard. SDDC is already Arc Onboarded")
-            
-        if config["isAVS"]:
-            dhcp_data_converter: Converter = DHCPConverter()
-            segment_data_converter: Converter = SegmentConverter()
-            if config["isStatic"]:
-                nsx_orchestrator: Orchestrator = NSXOrchestor(_customer_details,
-                                                              dhcp_data_converter.convert_data(config),
-                                                              segment_data_converter.convert_data(config))
-            else:
-                nsx_orchestrator: Orchestrator = NSXOrchestor(_customer_details,
-                                                              None,
-                                                              segment_data_converter.convert_data(config))
-            nsx_orchestrator.orchestrate()
-        arc_vmware_res = ArcVMwareResources(config)
-        appliance_setup = ApplianceSetup(config, arc_vmware_res, isAutomated)
-
-        env_setup = VMwareEnvSetup(config)
-        env_setup.setup()
-
-        vcenterId = appliance_setup.create()
-        if config["isAVS"] and config["register"]:
-            register_with_private_cloud(_customer_details.customer_resource, vcenterId)
+        _onboard(config, _customer_details, isAutomated)
     elif operation == 'offboard':
         # Removing confirm_prompts for automated testing
         if (isAutomated == False) and not confirm_prompt('Do you want to proceed with offboard operation?'):
             raise ProgramExit('User chose to exit the program.')
-        if config["isAVS"] and config["register"]:
+        if (config["isAVS"] and config["register"]
+                and ArcAddOnRetriever().retrieve_data(_customer_details.customer_resource) is not None):
             deregister_from_private_cloud(_customer_details.customer_resource)
         arc_vmware_res = ArcVMwareResources(config)
         appliance_setup = ApplianceSetup(config, arc_vmware_res, isAutomated)
